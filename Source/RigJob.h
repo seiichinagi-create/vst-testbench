@@ -4,6 +4,7 @@
 #include "RigRender.h"
 #include "EventSequence.h"
 #include "MixStrips.h"
+#include "PluginLoad.h"
 
 //==============================================================================
 // Job description shared by the bench (which writes it) and the rig worker process (which runs it).
@@ -81,7 +82,7 @@ namespace rigjob
         if (note != nullptr)
             note ("loading " + role + " " + desc.name);
         juce::String err;
-        auto plugin = formats.createPluginInstance (desc, spec.sampleRate, spec.block, err);
+        auto plugin = pluginload::create (formats, desc, spec.sampleRate, spec.block, err);   // checks the class (Waves shells)
         if (plugin == nullptr)
         {
             error = role + ": load failed: " + err;

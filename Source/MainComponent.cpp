@@ -1,6 +1,7 @@
 #include "MainComponent.h"
 #include "MixGraph.h"
 #include "MixStrips.h"
+#include "PluginLoad.h"
 
 namespace
 {
@@ -683,8 +684,27 @@ void MainComponent::refreshRecentList()
 {
     recentCombo.clear (juce::dontSendNotification);
     auto types = knownPlugins.getTypes();
+    // Item ids stay "index in getTypes() + 1" (onChange reads them that way); only the display order changes:
+    // grouped by manufacturer, then by name, so the classes of one shell (Waves) sit together under one heading.
+    juce::Array<int> order;
     for (int i = 0; i < types.size(); ++i)
+        order.add (i);
+    std::sort (order.begin(), order.end(), [&types] (int a, int b)
+    {
+        const auto ma = types[a].manufacturerName.toLowerCase(), mb = types[b].manufacturerName.toLowerCase();
+        if (ma != mb) return ma < mb;
+        return types[a].name.compareNatural (types[b].name) < 0;
+    });
+    juce::String lastMaker = "\x01";
+    for (const int i : order)
+    {
+        if (types[i].manufacturerName != lastMaker)
+        {
+            lastMaker = types[i].manufacturerName;
+            recentCombo.addSectionHeading (lastMaker.isNotEmpty() ? lastMaker : juce::String ("(unknown maker)"));
+        }
         recentCombo.addItem ((types[i].isInstrument ? "[inst] " : "[fx] ") + types[i].name, i + 1);
+    }
     recentCombo.setTextWhenNothingSelected (types.isEmpty() ? "(none cached yet)"
                                                             : "select cached plugin...");
 }
@@ -756,16 +776,143 @@ void MainComponent::loadPluginDialog (bool asInstrument, int track)
             auto* fmt = vst3Format();
             if (fmt == nullptr) { setStatus ("VST3 format not available."); return; }
 
-            juce::OwnedArray<juce::PluginDescription> found;
             setStatus ("Scanning " + file.getFileName() + " ...");
-            knownPlugins.scanAndAddFile (file.getFullPathName(), true, found, *fmt);
-            saveKnownPlugins();
-            refreshRecentList();
+            const auto found = typesInFile (file.getFullPathName());
 
             if (found.isEmpty())
                 setStatus ("No plugin found in " + file.getFileName());
+            else if (found.size() == 1)
+                loadPluginFromDescription (found.getReference (0), asInstrument, track);
             else
-                loadPluginFromDescription (*found.getFirst(), asInstrument, track);
+                choosePluginClass (found, asInstrument, track);   // a shell (Waves): one module, many plug-ins
+        });
+}
+
+juce::Array<juce::PluginDescription> MainComponent::typesInFile (const juce::String& path)
+{
+    juce::Array<juce::PluginDescription> result;
+    auto* fmt = vst3Format();
+    if (fmt == nullptr)
+        return result;
+
+    // scanAndAddFile adds every class of the module to the cache; with dontRescan it returns the cached classes
+    // of a file it has already seen. Earlier versions of this host took only the first one, which for a Waves
+    // shell meant "Waves Stream Send Stereo" whatever was asked for.
+    juce::OwnedArray<juce::PluginDescription> found;
+    knownPlugins.scanAndAddFile (path, true, found, *fmt);
+    if (found.isEmpty())
+    {
+        // the cache stores the path as JUCE wrote it at scan time; a request may spell it differently
+        const juce::File wanted (path);
+        for (const auto& t : knownPlugins.getTypes())
+            if (juce::File (t.fileOrIdentifier) == wanted)
+                result.add (t);
+    }
+    for (auto* d : found)
+        result.add (*d);
+    saveKnownPlugins();
+    refreshRecentList();
+
+    std::sort (result.begin(), result.end(), [] (const juce::PluginDescription& a, const juce::PluginDescription& b)
+               { return a.name.compareNatural (b.name) < 0; });
+    return result;
+}
+
+const juce::PluginDescription* MainComponent::pickType (const juce::Array<juce::PluginDescription>& types,
+                                                        const juce::String& name, const juce::String& uid, bool wantInst)
+{
+    if (uid.isNotEmpty())
+    {
+        for (const auto& t : types)
+            if (juce::String::toHexString (t.uniqueId).equalsIgnoreCase (uid)) return &t;
+        return nullptr;
+    }
+    if (name.isEmpty())
+        return nullptr;
+    // exact name of the wanted kind, exact name of any kind, then the same two with a substring
+    for (int pass = 0; pass < 4; ++pass)
+        for (const auto& t : types)
+        {
+            const bool kindOk = pass % 2 == 1 || t.isInstrument == wantInst;
+            const bool nameOk = pass < 2 ? t.name.equalsIgnoreCase (name) : t.name.containsIgnoreCase (name);
+            if (kindOk && nameOk) return &t;
+        }
+    return nullptr;
+}
+
+bool MainComponent::resolvePluginSpec (const juce::String& spec, bool wantInst, juce::PluginDescription& out,
+                                       juce::String& error)
+{
+    // "path|Class Name": the part after the last '|' that follows ".vst3" names a class inside the module
+    juce::String path = spec, cls;
+    const int bar = spec.lastIndexOfChar ('|');
+    if (bar > 0 && spec.substring (0, bar).trimEnd().endsWithIgnoreCase (".vst3"))
+    {
+        path = spec.substring (0, bar).trim();
+        cls  = spec.substring (bar + 1).trim();
+    }
+
+    if (path.endsWithIgnoreCase (".vst3") || juce::File::isAbsolutePath (path))
+    {
+        const auto types = typesInFile (juce::File (path).getFullPathName());
+        if (types.isEmpty()) { error = "no plugin found in " + path; return false; }
+        if (cls.isEmpty() && types.size() == 1) { out = types.getReference (0); return true; }
+        if (auto* t = pickType (types, cls, {}, wantInst)) { out = *t; return true; }
+        juce::StringArray names;
+        for (const auto& t : types) if (names.size() < 30) names.add (t.name);
+        if (types.size() > names.size()) names.add ("... (" + juce::String (types.size() - names.size()) + " more: scan_plugin lists them all)");
+        error = juce::File (path).getFileName() + " holds " + juce::String (types.size()) + " plug-ins; "
+              + (cls.isEmpty() ? juce::String ("add \"|<name>\" to pick one: ") : "none matches \"" + cls + "\": ")
+              + names.joinIntoString (", ");
+        return false;
+    }
+
+    if (auto* t = pickType (knownPlugins.getTypes(), spec, {}, wantInst)) { out = *t; return true; }
+    error = "no cached plugin matching \"" + spec + "\"";
+    return false;
+}
+
+void MainComponent::choosePluginClass (const juce::Array<juce::PluginDescription>& types, bool asInstrument, int track)
+{
+    // Long shells (hundreds of Waves plug-ins) get one sub-menu per first letter so the menu fits on screen.
+    auto menuTypes = std::make_shared<juce::Array<juce::PluginDescription>> (types);
+    juce::PopupMenu menu;
+    menu.addSectionHeader (juce::File (types.getReference (0).fileOrIdentifier).getFileName()
+                           + " - " + juce::String (types.size()) + " plug-ins");
+    const auto label = [] (const juce::PluginDescription& d)
+    { return (d.isInstrument ? "[inst] " : "[fx] ") + d.name; };
+
+    if (types.size() <= 40)
+    {
+        for (int i = 0; i < types.size(); ++i)
+            menu.addItem (i + 1, label (types.getReference (i)));
+    }
+    else
+    {
+        juce::PopupMenu sub;
+        juce::juce_wchar letter = 0;
+        for (int i = 0; i < types.size(); ++i)
+        {
+            const auto first = juce::CharacterFunctions::toUpperCase (types.getReference (i).name[0]);
+            if (first != letter && sub.getNumItems() > 0)
+            {
+                menu.addSubMenu (juce::String::charToString (letter), sub);
+                sub = juce::PopupMenu();
+            }
+            letter = first;
+            sub.addItem (i + 1, label (types.getReference (i)));
+        }
+        if (sub.getNumItems() > 0)
+            menu.addSubMenu (juce::String::charToString (letter), sub);
+    }
+
+    setStatus ("Pick one of the " + juce::String (types.size()) + " plug-ins in this file");
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&statusLabel),
+        [safe = juce::Component::SafePointer<MainComponent> (this), menuTypes, asInstrument, track] (int result)
+        {
+            if (safe == nullptr) return;
+            if (result <= 0 || result > menuTypes->size()) { safe->setStatus ("No plug-in picked."); return; }
+            safe->loadPluginFromDescription (menuTypes->getReference (result - 1), asInstrument, track);
         });
 }
 
@@ -779,9 +926,11 @@ void MainComponent::loadPluginFromDescription (const juce::PluginDescription& de
     ++pendingLoads;
     formatManager.createPluginInstanceAsync (
         desc, rate, block,
-        [this, desc, asInstrument, track] (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
+        [this, desc, asInstrument, track, rate, block] (std::unique_ptr<juce::AudioPluginInstance> made, const juce::String& loadError)
         {
             --pendingLoads;
+            auto error = loadError;
+            auto instance = pluginload::ensureWantedClass (std::move (made), formatManager, desc, rate, block, error);
             if (instance == nullptr)
             {
                 setStatus ("Load failed: " + error);
@@ -1466,8 +1615,11 @@ void MainComponent::createOfflineInstAndBounce()
     formatManager.createPluginInstanceAsync (
         currentInstDesc,
         setup.sampleRate > 0 ? setup.sampleRate : 48000.0, 4096,
-        [this] (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
+        [this, desc = currentInstDesc, rate = setup.sampleRate > 0 ? setup.sampleRate : 48000.0]
+        (std::unique_ptr<juce::AudioPluginInstance> made, const juce::String& loadError)
         {
+            auto error = loadError;
+            auto instance = pluginload::ensureWantedClass (std::move (made), formatManager, desc, rate, 4096, error);
             offlineInstLoading = false;
             if (instance == nullptr)
             {
@@ -1701,8 +1853,11 @@ void MainComponent::createOfflineFx()
     formatManager.createPluginInstanceAsync (
         currentFxDesc,
         fileSampleRate > 0 ? fileSampleRate : 48000.0, 4096,
-        [this] (std::unique_ptr<juce::AudioPluginInstance> instance, const juce::String& error)
+        [this, desc = currentFxDesc, rate = fileSampleRate > 0 ? fileSampleRate : 48000.0]
+        (std::unique_ptr<juce::AudioPluginInstance> made, const juce::String& loadError)
         {
+            auto error = loadError;
+            auto instance = pluginload::ensureWantedClass (std::move (made), formatManager, desc, rate, 4096, error);
             offlineFxLoading = false;
             if (instance == nullptr)
             {

@@ -46,6 +46,7 @@ Client: `python tools/tb.py <cmd> key=value ...` (or a JSON body), `--wait` bloc
 |---|---|---|
 | status | | source, plugins, transport, MIDI/bounce, MPE, audio device, output level (peak/rms since last call), `busy` |
 | list_plugins / load_plugin / remove_plugin | `role=fx\|inst`, `path=...vst3` or `name=` (cached) | loading is async: wait for `busy=false` |
+| scan_plugin | `path=...vst3` | every class inside one module, with `uid`. **A shell module (Waves WaveShell) holds many plug-ins** (WaveShell1-VST3 17.1: 620): `load_plugin path=... name=<class>` (or `uid=`, or `path=X.vst3\|<class>`) picks one; a path alone fails and lists them. rig_render / ara_probe take `X.vst3\|<class>`. The first scan of a large shell takes ~2-3 min on the message thread (a control call times out at 120 s; the scan finishes and is cached). The file dialog shows a menu of the classes. Loads check the uid of what was made: JUCE 8.0.13 can instantiate the wrong class of a shell (see `Source/PluginLoad.h`) |
 | list_params | `role`, `filter`, `limit` | normalized value + text |
 | set_param / set_params | `role`, `name` or `index`, `value` (0..1) or `text`; batch: `values=[...]` | goes through the host, so knob-driven re-render / re-bounce still triggers |
 | save_state / load_state | `role`, `path` | raw plugin state |

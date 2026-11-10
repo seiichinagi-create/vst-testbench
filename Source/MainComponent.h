@@ -184,6 +184,18 @@ private:
     juce::File midiThruFile() const;
     bool ensureOutputDevice();
     juce::AudioPluginFormat* vst3Format() const;
+    // One module file can hold many plug-in classes (a Waves WaveShell holds one class per Waves plug-in).
+    // typesInFile scans the file (once; later calls read the cache) and returns every class in it, sorted by name.
+    juce::Array<juce::PluginDescription> typesInFile (const juce::String& path);
+    // Picks one class: uid (hex uniqueId) when given, else an exact name, else a name substring; the kind
+    // (instrument / effect) is preferred, not required. nullptr when nothing matches.
+    static const juce::PluginDescription* pickType (const juce::Array<juce::PluginDescription>&, const juce::String& name,
+                                                    const juce::String& uid, bool wantInst);
+    // "C:/.../X.vst3", "C:/.../X.vst3|Class Name", or a cached name. A module with several classes needs the
+    // "|Class Name" part; without it the lookup fails and `error` lists the classes.
+    bool resolvePluginSpec (const juce::String& spec, bool wantInst, juce::PluginDescription& out, juce::String& error);
+    // The file dialog found a module with several classes: let the user pick one from a menu, then load it.
+    void choosePluginClass (const juce::Array<juce::PluginDescription>&, bool asInstrument, int track);
     int currentSourceMode() const;
 
     //== audio graph ==

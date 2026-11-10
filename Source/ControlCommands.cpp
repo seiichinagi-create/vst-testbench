@@ -392,9 +392,36 @@ juce::var MainComponent::handleControl (const juce::var& req)
             put (p, "kind", t.isInstrument ? "inst" : "fx");
             put (p, "file", t.fileOrIdentifier);
             put (p, "manufacturer", t.manufacturerName);
+            put (p, "uid", juce::String::toHexString (t.uniqueId));
             list.add (p);
         }
         auto o = makeObj();
+        put (o, "plugins", list);
+        return o;
+    }
+
+    // scan_plugin path=X.vst3: every class inside one module (a Waves WaveShell holds one per Waves plug-in)
+    if (cmd == "scan_plugin")
+    {
+        const auto path = str (req, "path");
+        if (path.isEmpty()) return fail ("give \"path\" (a .vst3)");
+        const juce::File f (path);
+        if (! f.exists()) return fail ("no such file: " + path);
+        juce::Array<juce::var> list;
+        for (const auto& t : typesInFile (f.getFullPathName()))
+        {
+            auto p = makeObj();
+            put (p, "name", t.name);
+            put (p, "kind", t.isInstrument ? "inst" : "fx");
+            put (p, "category", t.category);
+            put (p, "uid", juce::String::toHexString (t.uniqueId));
+            put (p, "ins", t.numInputChannels);
+            put (p, "outs", t.numOutputChannels);
+            list.add (p);
+        }
+        auto o = makeObj();
+        put (o, "file", f.getFullPathName());
+        put (o, "count", list.size());
         put (o, "plugins", list);
         return o;
     }
@@ -410,31 +437,42 @@ juce::var MainComponent::handleControl (const juce::var& req)
         if (loadTrack >= trkInst2 && loadTrack < numTracks && req.hasProperty ("midi_channels"))
             midiFilters[loadTrack]->setMask (maskFromChannels (req["midi_channels"]));
 
-        const auto path = str (req, "path");
-        const auto name = str (req, "name");
+        auto path = str (req, "path");
+        auto name = str (req, "name");
+        const auto uid  = str (req, "uid");     // hex uniqueId from list_plugins / scan_plugin
+        // "X.vst3|Class Name" (the form rig_render takes) = path + name
+        if (const int bar = path.lastIndexOfChar ('|'); bar > 0 && path.substring (0, bar).trimEnd().endsWithIgnoreCase (".vst3"))
+        {
+            if (name.isEmpty()) name = path.substring (bar + 1).trim();
+            path = path.substring (0, bar).trim();
+        }
         if (path.isNotEmpty())
         {
-            auto* fmt = vst3Format();
-            if (fmt == nullptr) return fail ("VST3 format not available");
             const juce::File f (path);
             if (! f.exists()) return fail ("no such file: " + path);
-            juce::OwnedArray<juce::PluginDescription> found;
-            knownPlugins.scanAndAddFile (f.getFullPathName(), true, found, *fmt);
-            saveKnownPlugins();
-            refreshRecentList();
+            const auto found = typesInFile (f.getFullPathName());
             if (found.isEmpty()) return fail ("no plugin found in " + f.getFileName());
-            loadPluginFromDescription (*found.getFirst(), asInst, loadTrack);
-        }
-        else if (name.isNotEmpty())
-        {
-            const juce::PluginDescription* hit = nullptr;
-            auto types = knownPlugins.getTypes();
-            for (const auto& t : types)
-                if (t.isInstrument == asInst && t.name.equalsIgnoreCase (name)) { hit = &t; break; }
+            // A shell module (Waves) holds many classes: "name" or "uid" picks one of them.
+            const juce::PluginDescription* hit = found.size() == 1 && name.isEmpty() && uid.isEmpty()
+                                                     ? &found.getReference (0)
+                                                     : pickType (found, name, uid, asInst);
             if (hit == nullptr)
-                for (const auto& t : types)
-                    if (t.isInstrument == asInst && t.name.containsIgnoreCase (name)) { hit = &t; break; }
-            if (hit == nullptr) return fail ("no cached " + role + " plugin matching \"" + name + "\" (use path=...vst3)");
+            {
+                juce::StringArray names;
+                for (const auto& t : found) if (names.size() < 30) names.add (t.name);
+                if (found.size() > names.size()) names.add ("... (" + juce::String (found.size() - names.size()) + " more: scan_plugin lists them all)");
+                return fail (f.getFileName() + " holds " + juce::String (found.size()) + " plug-ins; "
+                             + (name.isEmpty() && uid.isEmpty() ? juce::String ("give name=... (or uid=...) to pick one: ")
+                                                                : juce::String ("none matches: "))
+                             + names.joinIntoString (", "));
+            }
+            loadPluginFromDescription (*hit, asInst, loadTrack);
+        }
+        else if (name.isNotEmpty() || uid.isNotEmpty())
+        {
+            const auto types = knownPlugins.getTypes();
+            const auto* hit = pickType (types, name, uid, asInst);
+            if (hit == nullptr) return fail ("no cached " + role + " plugin matching \"" + name + uid + "\" (use path=...vst3)");
             loadPluginFromDescription (*hit, asInst, loadTrack);
         }
         else
@@ -983,23 +1021,11 @@ juce::var MainComponent::startRigRender (const juce::var& req)
     auto* fmt = vst3Format();
     if (fmt == nullptr) return fail ("VST3 format not available");
 
-    // resolves a plugin name or .vst3 path to its description
+    // resolves a plugin name, a .vst3 path, or "path.vst3|Class Name" (a class inside a shell such as Waves)
+    juce::String lookupError;
     auto findPlugin = [&] (const juce::String& what, bool wantInst, juce::PluginDescription& desc) -> bool
     {
-        if (what.endsWithIgnoreCase (".vst3") || juce::File::isAbsolutePath (what))
-        {
-            juce::OwnedArray<juce::PluginDescription> types;
-            knownPlugins.scanAndAddFile (juce::File (what).getFullPathName(), true, types, *fmt);
-            if (types.isEmpty()) return false;
-            desc = *types.getFirst();
-            return true;
-        }
-        auto types = knownPlugins.getTypes();
-        for (const auto& t : types)
-            if (t.isInstrument == wantInst && t.name.equalsIgnoreCase (what)) { desc = t; return true; }
-        for (const auto& t : types)
-            if (t.isInstrument == wantInst && t.name.containsIgnoreCase (what)) { desc = t; return true; }
-        return false;
+        return resolvePluginSpec (what, wantInst, desc, lookupError);
     };
 
     // One slot (`role`) of a request object `src`: returns a stage object, or a void var if the slot is empty.
@@ -1046,7 +1072,7 @@ juce::var MainComponent::startRigRender (const juce::var& req)
         // an ARA plug-in (Melodyne, SpectraLayers) may be listed as an instrument or as an effect
         if (! findPlugin (what, wantInst, desc) && ! (role == "ara" && findPlugin (what, ! wantInst, desc)))
         {
-            error = role + ": no plugin matching \"" + what + "\"";
+            error = role + ": " + lookupError;
             return {};
         }
         put (stage, "kind", "plugin");
@@ -1561,25 +1587,10 @@ juce::var MainComponent::startAraProbe (const juce::var& req)
     if (what.isEmpty()) return fail ("give \"name\" (a cached plug-in) or \"path\" (a .vst3)");
 
     juce::PluginDescription desc;
-    bool found = false;
-    if (what.endsWithIgnoreCase (".vst3") || juce::File::isAbsolutePath (what))
-    {
-        if (auto* fmt = vst3Format())
-        {
-            juce::OwnedArray<juce::PluginDescription> types;
-            knownPlugins.scanAndAddFile (juce::File (what).getFullPathName(), true, types, *fmt);
-            if (! types.isEmpty()) { desc = *types.getFirst(); found = true; }
-        }
-    }
-    else
-    {
-        for (const auto& t : knownPlugins.getTypes())
-            if (t.name.equalsIgnoreCase (what)) { desc = t; found = true; break; }
-        if (! found)
-            for (const auto& t : knownPlugins.getTypes())
-                if (t.name.containsIgnoreCase (what)) { desc = t; found = true; break; }
-    }
-    if (! found) return fail ("no plug-in matching \"" + what + "\"");
+    juce::String lookupError;
+    // an ARA plug-in may be listed as an instrument or as an effect: try both kinds
+    const bool found = resolvePluginSpec (what, true, desc, lookupError);
+    if (! found) return fail (lookupError);
 
     araProbePending = true;
     araProbeResult = juce::var();
