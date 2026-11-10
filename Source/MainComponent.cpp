@@ -758,7 +758,94 @@ void MainComponent::showAudioSettings()
 }
 
 //==============================================================================
+juce::PopupMenu MainComponent::buildPluginMenu (bool asInstrument, std::shared_ptr<juce::Array<juce::PluginDescription>>& typesOut)
+{
+    // A menu of the plug-ins already known (one entry per class, so every plug-in inside a Waves shell is its own
+    // entry), grouped by maker; the file dialog is the last item. The file dialog alone could only show files, and a
+    // shell is one file for hundreds of plug-ins.
+    auto types = std::make_shared<juce::Array<juce::PluginDescription>>();
+    typesOut = types;
+    for (const auto& t : knownPlugins.getTypes())
+        if (t.isInstrument == asInstrument)
+            types->add (t);
+    std::sort (types->begin(), types->end(), [] (const juce::PluginDescription& a, const juce::PluginDescription& b)
+    {
+        const auto ma = a.manufacturerName.toLowerCase(), mb = b.manufacturerName.toLowerCase();
+        if (ma != mb) return ma < mb;
+        const int c = a.name.compareNatural (b.name);
+        return c != 0 ? c < 0 : a.fileOrIdentifier > b.fileOrIdentifier;   // newest shell version first
+    });
+
+    const auto label = [&types] (int i)
+    {
+        // the same class name in two files (two WaveShell versions): say which file
+        const auto& d = types->getReference (i);
+        const bool dup = (i > 0 && types->getReference (i - 1).name == d.name && types->getReference (i - 1).manufacturerName == d.manufacturerName)
+                      || (i + 1 < types->size() && types->getReference (i + 1).name == d.name && types->getReference (i + 1).manufacturerName == d.manufacturerName);
+        return dup ? d.name + "   (" + juce::File (d.fileOrIdentifier).getFileNameWithoutExtension() + ")" : d.name;
+    };
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader (asInstrument ? "Load an instrument" : "Load an effect");
+    for (int i = 0; i < types->size();)
+    {
+        const auto maker = types->getReference (i).manufacturerName;
+        int end = i;
+        while (end < types->size() && types->getReference (end).manufacturerName == maker)
+            ++end;
+
+        juce::PopupMenu makerMenu;
+        if (end - i <= 40)
+        {
+            for (int k = i; k < end; ++k)
+                makerMenu.addItem (k + 1, label (k));
+        }
+        else
+        {
+            // a large shell (Waves: 600+) gets one sub-menu per first letter so the menu fits on screen
+            juce::PopupMenu sub;
+            juce::juce_wchar letter = 0;
+            for (int k = i; k < end; ++k)
+            {
+                const auto first = juce::CharacterFunctions::toUpperCase (types->getReference (k).name[0]);
+                if (first != letter && sub.getNumItems() > 0)
+                {
+                    makerMenu.addSubMenu (juce::String::charToString (letter), sub);
+                    sub = juce::PopupMenu();
+                }
+                letter = first;
+                sub.addItem (k + 1, label (k));
+            }
+            if (sub.getNumItems() > 0)
+                makerMenu.addSubMenu (juce::String::charToString (letter), sub);
+        }
+        menu.addSubMenu ((maker.isNotEmpty() ? maker : juce::String ("(unknown maker)"))
+                         + "  (" + juce::String (end - i) + ")", makerMenu);
+        i = end;
+    }
+    if (types->isEmpty())
+        menu.addItem (-1, "(no plug-ins scanned yet)", false);
+    menu.addSeparator();
+    menu.addItem (browseId, "Browse .vst3 file...");
+
+    return menu;
+}
+
 void MainComponent::loadPluginDialog (bool asInstrument, int track)
+{
+    std::shared_ptr<juce::Array<juce::PluginDescription>> types;
+    auto menu = buildPluginMenu (asInstrument, types);
+    menu.showMenuAsync (juce::PopupMenu::Options(),
+        [safe = juce::Component::SafePointer<MainComponent> (this), types, asInstrument, track] (int result)
+        {
+            if (safe == nullptr || result == 0) return;
+            if (result == browseId) { safe->browsePluginFile (asInstrument, track); return; }
+            if (result > 0 && result <= types->size())
+                safe->loadPluginFromDescription (types->getReference (result - 1), asInstrument, track);
+        });
+}
+
+void MainComponent::browsePluginFile (bool asInstrument, int track)
 {
     auto chooser = std::make_shared<juce::FileChooser> (
         asInstrument ? "Select a VST3 instrument" : "Select a VST3 effect",

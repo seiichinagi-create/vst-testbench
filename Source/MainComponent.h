@@ -48,7 +48,12 @@ private:
 
     //== actions ==
     void showAudioSettings();
-    void loadPluginDialog (bool asInstrument, int track = 1);
+    void loadPluginDialog (bool asInstrument, int track = 1);   // menu of the known plug-ins, then "Browse..."
+    void browsePluginFile (bool asInstrument, int track = 1);   // the file dialog (a shell file -> choosePluginClass)
+    // The menu loadPluginDialog shows; item id = index in typesOut + 1, browseId = the file dialog.
+    // The control command plugin_menu walks the same object, so the menu can be checked without clicking.
+    static constexpr int browseId = 1000000;
+    juce::PopupMenu buildPluginMenu (bool asInstrument, std::shared_ptr<juce::Array<juce::PluginDescription>>& typesOut);
     void loadPluginFromDescription (const juce::PluginDescription&, bool asInstrument, int track = 1);
     void setEffectNode (std::unique_ptr<juce::AudioPluginInstance>, const juce::PluginDescription&);
     void setInstrumentNode (std::unique_ptr<juce::AudioPluginInstance>, const juce::PluginDescription&);

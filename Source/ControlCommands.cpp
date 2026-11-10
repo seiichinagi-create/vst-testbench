@@ -400,6 +400,33 @@ juce::var MainComponent::handleControl (const juce::var& req)
         return o;
     }
 
+    // plugin_menu kind=fx|inst: the menu the Load / Ins buttons open, as a tree (sub-menus with their items)
+    if (cmd == "plugin_menu")
+    {
+        std::shared_ptr<juce::Array<juce::PluginDescription>> types;
+        const auto menu = buildPluginMenu (str (req, "kind", "fx") == "inst", types);
+        std::function<juce::var (const juce::PopupMenu&)> walk = [&walk] (const juce::PopupMenu& m) -> juce::var
+        {
+            juce::Array<juce::var> items;
+            for (juce::PopupMenu::MenuItemIterator it (m); it.next();)
+            {
+                const auto& item = it.getItem();
+                if (item.isSeparator) continue;
+                auto e = makeObj();
+                put (e, "text", item.text);
+                if (item.isSectionHeader) put (e, "header", true);
+                if (item.subMenu != nullptr) put (e, "items", walk (*item.subMenu));
+                else if (! item.isSectionHeader) put (e, "id", item.itemID);
+                items.add (e);
+            }
+            return items;
+        };
+        auto o = makeObj();
+        put (o, "classes", types != nullptr ? types->size() : 0);
+        put (o, "menu", walk (menu));
+        return o;
+    }
+
     // scan_plugin path=X.vst3: every class inside one module (a Waves WaveShell holds one per Waves plug-in)
     if (cmd == "scan_plugin")
     {
@@ -987,7 +1014,7 @@ juce::var MainComponent::handleControl (const juce::var& req)
     {
         auto o = makeObj();
         put (o, "commands", juce::StringArray ({
-            "ping", "status", "graph_dump", "track_set", "track_status", "render_mix", "list_plugins", "load_plugin", "remove_plugin", "set_bypass",
+            "ping", "status", "graph_dump", "track_set", "track_status", "render_mix", "list_plugins", "scan_plugin", "plugin_menu", "load_plugin", "remove_plugin", "set_bypass",
             "list_params", "set_param", "set_params", "save_state", "load_state",
             "show_editor", "screenshot", "set_source", "load_audio", "play", "stop", "seek", "transport", "loop",
             "prerender", "rig_render", "ara_probe", "load_midi", "export_midi", "mpe", "midi_send", "midi_play", "midi_play_file", "midi_stop",
