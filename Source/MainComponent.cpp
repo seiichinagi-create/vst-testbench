@@ -2,6 +2,9 @@
 #include "MixGraph.h"
 #include "MixStrips.h"
 #include "PluginLoad.h"
+#include "PluginFolders.h"
+#include <set>
+#include <map>
 
 namespace
 {
@@ -490,6 +493,8 @@ MainComponent::MainComponent()
     startTimerHz (10);
     applyModePreset();
     setSize (960, 880 + mixerHeight);   // flow-diagram layout: SOURCE / PROCESS / FX+OUT boxes
+    if (pendingStartupNote.isNotEmpty())
+        setStatus (pendingStartupNote);
 }
 
 MainComponent::~MainComponent()
@@ -660,6 +665,21 @@ void MainComponent::loadKnownPlugins()
     if (auto xml = juce::XmlDocument::parse (cacheFile()))
         knownPlugins.recreateFromXml (*xml);
 
+    // The bench died while a folder scan was loading this module (scanNextInQueue writes the path first):
+    // never load it again on a scan; "Retry the skipped" in the scan menu takes it off the list.
+    const auto pedal = scanPedalFile();
+    if (pedal.existsAsFile())
+    {
+        const auto crashed = pedal.loadFileAsString().trim();
+        pedal.deleteFile();
+        if (crashed.isNotEmpty())
+        {
+            knownPlugins.addToBlacklist (crashed);
+            saveKnownPlugins();
+            pendingStartupNote = "Last folder scan crashed in " + juce::File (crashed).getFileName() + ": it is skipped from now on.";
+        }
+    }
+
     // A plug-in that moved or was installed twice (a nested copy: Flesh808.vst3\Flesh808.vst3) leaves entries whose file is gone;
     // a lookup by name would pick the first one and fail with "No compatible plug-in format exists". Drop them.
     auto types = knownPlugins.getTypes();
@@ -680,6 +700,174 @@ void MainComponent::saveKnownPlugins()
         xml->writeTo (cacheFile());
 }
 
+//==============================================================================
+juce::File MainComponent::scanPedalFile() const { return appDir().getChildFile ("scanning_now.txt"); }
+
+namespace
+{
+    // The cache may hold the binary inside a bundle (X.vst3\Contents\x86_64-win\X.vst3) where the folder listing
+    // has the bundle (X.vst3): compare both as the bundle path, case-insensitively.
+    juce::String bundleKey (const juce::String& path)
+    {
+        auto p = juce::File (path).getFullPathName().toLowerCase();
+        const int c = p.indexOf ("\\contents\\");
+        return c > 0 && p.substring (0, c).endsWith (".vst3") ? p.substring (0, c) : p;
+    }
+}
+
+std::vector<pluginfolders::Bundle> MainComponent::folderBundles (std::set<juce::String>& knownOut)
+{
+    std::map<juce::String, juce::String> cachedMaker;
+    for (const auto& t : knownPlugins.getTypes())
+    {
+        const auto key = bundleKey (t.fileOrIdentifier);
+        knownOut.insert (key);
+        if (t.manufacturerName.trim().isNotEmpty())
+            cachedMaker.emplace (key, pluginfolders::tidyMaker (t.manufacturerName));
+    }
+    auto bundles = pluginfolders::listBundles (vst3Folder());
+    for (auto& b : bundles)
+    {
+        const auto it = cachedMaker.find (bundleKey (b.path));
+        if (it != cachedMaker.end()) b.maker = it->second;
+    }
+    pluginfolders::mergeMakerNames (bundles);
+    std::stable_sort (bundles.begin(), bundles.end(), [] (const pluginfolders::Bundle& a, const pluginfolders::Bundle& b)
+                      { return a.maker.compareIgnoreCase (b.maker) < 0; });
+    return bundles;
+}
+
+std::vector<MainComponent::MakerCount> MainComponent::makerCounts()
+{
+    std::set<juce::String> known;
+    const auto bundles = folderBundles (known);
+    std::set<juce::String> skipped;
+    for (const auto& b : knownPlugins.getBlacklistedFiles())
+        skipped.insert (bundleKey (b));
+
+    std::vector<MakerCount> result;
+    for (const auto& b : bundles)
+    {
+        if (result.empty() || result.back().maker != b.maker)
+            result.push_back ({ b.maker });
+        auto& m = result.back();
+        const auto key = bundleKey (b.path);
+        ++m.files;
+        if (known.count (key) != 0)        ++m.known;
+        else if (skipped.count (key) != 0) ++m.skipped;
+        else                               ++m.fresh;
+    }
+    return result;
+}
+
+bool MainComponent::startMakerScan (const juce::String& maker, bool retrySkipped, juce::String& error)
+{
+    if (makerScan.running) { error = "a scan of " + makerScan.maker + " is still running"; return false; }
+    if (vst3Format() == nullptr) { error = "VST3 format not available"; return false; }
+
+    std::set<juce::String> known;
+    const auto bundles = folderBundles (known);
+    const auto blacklist = knownPlugins.getBlacklistedFiles();
+    const auto blacklisted = [&blacklist] (const juce::String& path) -> juce::String
+    {
+        for (const auto& b : blacklist)
+            if (bundleKey (b) == bundleKey (path)) return b;
+        return {};
+    };
+
+    MakerScan job;
+    job.maker = maker;
+    bool makerExists = false;
+    for (const auto& b : bundles)
+    {
+        if (b.maker != maker) continue;
+        makerExists = true;
+        if (known.count (bundleKey (b.path)) != 0) continue;
+        const auto entry = blacklisted (b.path);
+        if (entry.isNotEmpty() != retrySkipped) continue;   // a normal scan takes the new files, a retry only the skipped ones
+        if (retrySkipped) knownPlugins.removeFromBlacklist (entry);
+        job.queue.add (b.path);
+    }
+    if (! makerExists) { error = "no maker \"" + maker + "\" in " + vst3Folder().getFullPathName(); return false; }
+    if (job.queue.isEmpty()) { error = "nothing to scan for " + maker + (retrySkipped ? " (no skipped files)" : " (all scanned)"); return false; }
+
+    job.total = job.queue.size();
+    job.running = true;
+    makerScan = job;
+    setStatus ("Scanning " + maker + ": 0 / " + juce::String (job.total));
+    juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MainComponent> (this)]
+                                     { if (safe != nullptr) safe->scanNextInQueue(); });
+    return true;
+}
+
+void MainComponent::scanNextInQueue()
+{
+    // One module per message-loop turn, so the window repaints and the control server answers between files
+    // (a single big module still blocks while it loads: Waves 17.1 takes 2-3 minutes).
+    auto& job = makerScan;
+    if (! job.running)
+        return;
+    if (job.queue.isEmpty())
+    {
+        job.running = false;
+        job.current.clear();
+        saveKnownPlugins();
+        refreshRecentList();
+        job.note = job.maker + ": " + juce::String (job.added.size()) + " files, " + juce::String (job.classes) + " plug-ins added"
+                 + (job.empty.isEmpty() ? juce::String() : ", " + juce::String (job.empty.size()) + " with no plug-in (skipped)");
+        setStatus ("Scan done. " + job.note);
+        return;
+    }
+
+    const auto path = job.queue[0];
+    job.queue.remove (0);
+    job.current = path;
+    setStatus ("Scanning " + job.maker + ": " + juce::String (job.done + 1) + " / " + juce::String (job.total)
+               + "  " + juce::File (path).getFileName());
+
+    // written BEFORE the module's code runs, deleted after it returned
+    scanPedalFile().replaceWithText (path);
+
+    juce::OwnedArray<juce::PluginDescription> found;
+    knownPlugins.scanAndAddFile (path, true, found, *vst3Format());
+    scanPedalFile().deleteFile();
+
+    if (found.isEmpty())
+    {
+        // no class (an old Waves shell with nothing installed, a broken bundle): do not load it on every scan
+        knownPlugins.addToBlacklist (path);
+        job.empty.add (path);
+    }
+    else
+    {
+        job.added.add (path);
+        job.classes += found.size();
+    }
+    ++job.done;
+    saveKnownPlugins();   // a crash on the next file keeps what this one found
+
+    juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MainComponent> (this)]
+                                     { if (safe != nullptr) safe->scanNextInQueue(); });
+}
+
+juce::var MainComponent::makerScanStatus() const
+{
+    const auto& job = makerScan;
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("running", job.running);
+    o->setProperty ("maker", job.maker);
+    o->setProperty ("done", job.done);
+    o->setProperty ("total", job.total);
+    o->setProperty ("current", job.current);
+    o->setProperty ("files_added", job.added.size());
+    o->setProperty ("plugins_added", job.classes);
+    juce::Array<juce::var> empty;
+    for (const auto& p : job.empty) empty.add (p);
+    o->setProperty ("empty", empty);
+    o->setProperty ("note", job.note);
+    return juce::var (o);
+}
+
 void MainComponent::refreshRecentList()
 {
     recentCombo.clear (juce::dontSendNotification);
@@ -691,16 +879,16 @@ void MainComponent::refreshRecentList()
         order.add (i);
     std::sort (order.begin(), order.end(), [&types] (int a, int b)
     {
-        const auto ma = types[a].manufacturerName.toLowerCase(), mb = types[b].manufacturerName.toLowerCase();
+        const auto ma = pluginfolders::tidyMaker (types[a].manufacturerName).toLowerCase(), mb = pluginfolders::tidyMaker (types[b].manufacturerName).toLowerCase();
         if (ma != mb) return ma < mb;
         return types[a].name.compareNatural (types[b].name) < 0;
     });
     juce::String lastMaker = "\x01";
     for (const int i : order)
     {
-        if (types[i].manufacturerName != lastMaker)
+        if (pluginfolders::tidyMaker (types[i].manufacturerName) != lastMaker)
         {
-            lastMaker = types[i].manufacturerName;
+            lastMaker = pluginfolders::tidyMaker (types[i].manufacturerName);
             recentCombo.addSectionHeading (lastMaker.isNotEmpty() ? lastMaker : juce::String ("(unknown maker)"));
         }
         recentCombo.addItem ((types[i].isInstrument ? "[inst] " : "[fx] ") + types[i].name, i + 1);
@@ -770,7 +958,7 @@ juce::PopupMenu MainComponent::buildPluginMenu (bool asInstrument, std::shared_p
             types->add (t);
     std::sort (types->begin(), types->end(), [] (const juce::PluginDescription& a, const juce::PluginDescription& b)
     {
-        const auto ma = a.manufacturerName.toLowerCase(), mb = b.manufacturerName.toLowerCase();
+        const auto ma = pluginfolders::tidyMaker (a.manufacturerName).toLowerCase(), mb = pluginfolders::tidyMaker (b.manufacturerName).toLowerCase();
         if (ma != mb) return ma < mb;
         const int c = a.name.compareNatural (b.name);
         return c != 0 ? c < 0 : a.fileOrIdentifier > b.fileOrIdentifier;   // newest shell version first
@@ -780,8 +968,8 @@ juce::PopupMenu MainComponent::buildPluginMenu (bool asInstrument, std::shared_p
     {
         // the same class name in two files (two WaveShell versions): say which file
         const auto& d = types->getReference (i);
-        const bool dup = (i > 0 && types->getReference (i - 1).name == d.name && types->getReference (i - 1).manufacturerName == d.manufacturerName)
-                      || (i + 1 < types->size() && types->getReference (i + 1).name == d.name && types->getReference (i + 1).manufacturerName == d.manufacturerName);
+        const bool dup = (i > 0 && types->getReference (i - 1).name == d.name && pluginfolders::tidyMaker (types->getReference (i - 1).manufacturerName) == pluginfolders::tidyMaker (d.manufacturerName))
+                      || (i + 1 < types->size() && types->getReference (i + 1).name == d.name && pluginfolders::tidyMaker (types->getReference (i + 1).manufacturerName) == pluginfolders::tidyMaker (d.manufacturerName));
         return dup ? d.name + "   (" + juce::File (d.fileOrIdentifier).getFileNameWithoutExtension() + ")" : d.name;
     };
 
@@ -789,9 +977,9 @@ juce::PopupMenu MainComponent::buildPluginMenu (bool asInstrument, std::shared_p
     menu.addSectionHeader (asInstrument ? "Load an instrument" : "Load an effect");
     for (int i = 0; i < types->size();)
     {
-        const auto maker = types->getReference (i).manufacturerName;
+        const auto maker = pluginfolders::tidyMaker (types->getReference (i).manufacturerName);
         int end = i;
-        while (end < types->size() && types->getReference (end).manufacturerName == maker)
+        while (end < types->size() && pluginfolders::tidyMaker (types->getReference (end).manufacturerName) == maker)
             ++end;
 
         juce::PopupMenu makerMenu;
@@ -828,6 +1016,36 @@ juce::PopupMenu MainComponent::buildPluginMenu (bool asInstrument, std::shared_p
     menu.addSeparator();
     menu.addItem (browseId, "Browse .vst3 file...");
 
+    // Scan the VST3 folder, one maker per click (see makerCounts / startMakerScan)
+    juce::PopupMenu scanMenu;
+    menuMakers.clear();
+    if (makerScan.running)
+        scanMenu.addItem (-1, "Scanning " + makerScan.maker + ": " + juce::String (makerScan.done) + " / "
+                              + juce::String (makerScan.total), false);
+    else
+    {
+        for (const auto& m : makerCounts())
+        {
+            const int idx = (int) menuMakers.size();
+            menuMakers.push_back (m.maker);
+            juce::String text = m.maker + "   (" + juce::String (m.files) + " files";
+            if (m.known   > 0) text << ", " << m.known << " scanned";
+            if (m.fresh   > 0) text << ", " << m.fresh << " new";
+            if (m.skipped > 0) text << ", " << m.skipped << " skipped";
+            text << ")";
+            if (m.skipped > 0)
+            {
+                juce::PopupMenu one;
+                one.addItem (scanBaseId + idx, "Scan the " + juce::String (m.fresh) + " new", m.fresh > 0);
+                one.addItem (retryBaseId + idx, "Retry the " + juce::String (m.skipped) + " skipped (crashed or empty before)");
+                scanMenu.addSubMenu (text, one);
+            }
+            else
+                scanMenu.addItem (scanBaseId + idx, text, m.fresh > 0);
+        }
+    }
+    menu.addSubMenu ("Scan VST3 folder by maker", scanMenu);
+
     return menu;
 }
 
@@ -840,6 +1058,16 @@ void MainComponent::loadPluginDialog (bool asInstrument, int track)
         {
             if (safe == nullptr || result == 0) return;
             if (result == browseId) { safe->browsePluginFile (asInstrument, track); return; }
+            if (result >= scanBaseId)
+            {
+                const bool retry = result >= retryBaseId;
+                const int idx = result - (retry ? retryBaseId : scanBaseId);
+                juce::String error;
+                if (idx >= 0 && idx < (int) safe->menuMakers.size()
+                    && ! safe->startMakerScan (safe->menuMakers[(size_t) idx], retry, error))
+                    safe->setStatus (error);
+                return;
+            }
             if (result > 0 && result <= types->size())
                 safe->loadPluginFromDescription (types->getReference (result - 1), asInstrument, track);
         });

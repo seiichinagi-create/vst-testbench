@@ -1,6 +1,8 @@
 #pragma once
 
 #include "LiveTransport.h"
+#include "PluginFolders.h"
+#include <set>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "vendor/SnLookAndFeel.h"
 #include "FilePlayerProcessor.h"
@@ -54,6 +56,32 @@ private:
     // The control command plugin_menu walks the same object, so the menu can be checked without clicking.
     static constexpr int browseId = 1000000;
     juce::PopupMenu buildPluginMenu (bool asInstrument, std::shared_ptr<juce::Array<juce::PluginDescription>>& typesOut);
+
+    //== scanning the VST3 folder one maker at a time ==
+    // Loading a module to scan it runs its code in this process: a bad plug-in can crash the bench and a big shell
+    // takes minutes. So the folder is grouped by maker without loading anything (PluginFolders.h) and the user
+    // scans one maker per request. Before each file its path goes to scanPedalFile(); if the bench dies during the
+    // scan, the next start finds the file there and blacklists that module (the batch is then known and small).
+    static constexpr int scanBaseId = 2000000, retryBaseId = 3000000;   // + index in menuMakers
+    struct MakerCount { juce::String maker; int files = 0, known = 0, fresh = 0, skipped = 0; };
+    std::vector<MakerCount> makerCounts();
+    // the folder's bundles; a bundle already in the cache takes the maker name its scan reported (Softube's
+    // binaries carry no CompanyName). knownOut: lower-case bundle paths that are in the cache.
+    std::vector<pluginfolders::Bundle> folderBundles (std::set<juce::String>& knownOut);
+    bool startMakerScan (const juce::String& maker, bool retrySkipped, juce::String& error);
+    juce::var makerScanStatus() const;
+    void scanNextInQueue();
+    juce::File scanPedalFile() const;
+    juce::File vst3Folder() const { return juce::File ("C:/Program Files/Common Files/VST3"); }
+    struct MakerScan
+    {
+        bool running = false;
+        juce::String maker, current, note;
+        juce::StringArray queue, added, empty;
+        int total = 0, done = 0, classes = 0;
+    } makerScan;
+    std::vector<juce::String> menuMakers;   // maker of each scan item in the last menu built
+    juce::String pendingStartupNote;        // shown in the status line once the window is up
     void loadPluginFromDescription (const juce::PluginDescription&, bool asInstrument, int track = 1);
     void setEffectNode (std::unique_ptr<juce::AudioPluginInstance>, const juce::PluginDescription&);
     void setInstrumentNode (std::unique_ptr<juce::AudioPluginInstance>, const juce::PluginDescription&);

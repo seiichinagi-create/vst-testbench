@@ -427,6 +427,39 @@ juce::var MainComponent::handleControl (const juce::var& req)
         return o;
     }
 
+    // scan_makers: the VST3 folder grouped by maker (read without loading any module), with what is scanned yet
+    if (cmd == "scan_makers")
+    {
+        juce::Array<juce::var> list;
+        for (const auto& m : makerCounts())
+        {
+            auto p = makeObj();
+            put (p, "maker", m.maker);
+            put (p, "files", m.files);
+            put (p, "scanned", m.known);
+            put (p, "new", m.fresh);
+            put (p, "skipped", m.skipped);
+            list.add (p);
+        }
+        auto o = makeObj();
+        put (o, "folder", vst3Folder().getFullPathName());
+        put (o, "makers", list);
+        return o;
+    }
+
+    // scan_maker maker=X [retry=true]: start scanning that maker's new files (retry: the skipped ones); returns at
+    // once, scan_status follows it. One module per message-loop turn, so this server keeps answering in between.
+    if (cmd == "scan_maker")
+    {
+        const auto maker = str (req, "maker");
+        if (maker.isEmpty()) return fail ("give \"maker\" (a name from scan_makers)");
+        juce::String error;
+        if (! startMakerScan (maker, (bool) req.getProperty ("retry", false), error)) return fail (error);
+        return makerScanStatus();
+    }
+
+    if (cmd == "scan_status") return makerScanStatus();
+
     // scan_plugin path=X.vst3: every class inside one module (a Waves WaveShell holds one per Waves plug-in)
     if (cmd == "scan_plugin")
     {
@@ -1014,7 +1047,7 @@ juce::var MainComponent::handleControl (const juce::var& req)
     {
         auto o = makeObj();
         put (o, "commands", juce::StringArray ({
-            "ping", "status", "graph_dump", "track_set", "track_status", "render_mix", "list_plugins", "scan_plugin", "plugin_menu", "load_plugin", "remove_plugin", "set_bypass",
+            "ping", "status", "graph_dump", "track_set", "track_status", "render_mix", "list_plugins", "scan_plugin", "plugin_menu", "scan_makers", "scan_maker", "scan_status", "load_plugin", "remove_plugin", "set_bypass",
             "list_params", "set_param", "set_params", "save_state", "load_state",
             "show_editor", "screenshot", "set_source", "load_audio", "play", "stop", "seek", "transport", "loop",
             "prerender", "rig_render", "ara_probe", "load_midi", "export_midi", "mpe", "midi_send", "midi_play", "midi_play_file", "midi_stop",
