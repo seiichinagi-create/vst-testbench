@@ -1285,12 +1285,14 @@ juce::var MainComponent::startRigRender (const juce::var& req)
         if (safe == nullptr)
             return;
         safe->rigResult = r;
+        if (r.hasProperty ("job_file"))
+            safe->work.keep();                              // the plug-in crashed: the job stays to be replayed
         auto done = std::move (safe->rigExtraDone);     // a caller that wants to act on the result (the MIDI bounce)
         safe->rigExtraDone = nullptr;
         if (done)
             done (r);
     };
-    if (! rigWorker.start (job, num (req, "timeout", 600.0), appDir(), error)) return fail (error);
+    if (! rigWorker.start (job, num (req, "timeout", 600.0), work.folder(), error)) return fail (error);
 
     auto o = makeObj();
     put (o, "started", true);
@@ -1337,7 +1339,7 @@ juce::var MainComponent::buildMixRequest (const MixOptions& opt, const juce::var
 {
     auto rq = makeObj();
     juce::Array<juce::var> tracks;
-    const auto dir = appDir();
+    const auto dir = work.folder();
 
     auto saveState = [&dir] (juce::AudioProcessor& p, const juce::String& name)
     {
@@ -1487,7 +1489,7 @@ void MainComponent::startMixBake()
     mixBakeDirty = false;
 
     ++bakeGeneration;
-    const auto out = appDir().getChildFile (juce::String::formatted ("mixbake_%04d.wav", bakeGeneration));
+    const auto out = work.file (juce::String::formatted ("mixbake_%04d.wav", bakeGeneration));
     auto o = makeObj();
     put (o, "out", out.getFullPathName());
     put (o, "tail", 2.0);
@@ -1588,7 +1590,7 @@ void MainComponent::finishMixBake (bool ok, const juce::File& out, const juce::S
 bool MainComponent::startMidiMixBounce()
 {
     ++bounceGeneration;
-    const auto out = appDir().getChildFile (juce::String::formatted ("midi_bounce_%04d.wav", bounceGeneration));
+    const auto out = work.file (juce::String::formatted ("midi_bounce_%04d.wav", bounceGeneration));
     auto o = makeObj();
     put (o, "out", out.getFullPathName());
     put (o, "tail", 4.0);          // the ring-out the in-process bounce gives

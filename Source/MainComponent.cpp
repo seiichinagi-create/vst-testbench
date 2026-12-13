@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "FfmpegDecode.h"
 #include "MixGraph.h"
 #include "MixStrips.h"
 #include "PluginLoad.h"
@@ -1752,6 +1753,7 @@ void MainComponent::openAudioFileDialog()
 void MainComponent::loadAudioFile (const juce::File& file)
 {
     abandonMidiChain();   // opening a plain audio file replaces the MIDI chain
+    ++fileLoads;
     std::unique_ptr<juce::AudioFormatReader> reader (audioFormats.createReaderFor (file));
     if (reader != nullptr)
     {
@@ -1765,24 +1767,18 @@ void MainComponent::loadAudioFile (const juce::File& file)
 
 void MainComponent::convertWithFfmpegAsync (const juce::File& source)
 {
-    const auto dest = appDir().getChildFile ("decode_cache.wav");
+    const int load = fileLoads;     // a name per load: the player may still be reading the last one
+    const auto dest = work.file (juce::String::formatted ("decode_cache_%04d.wav", load));
     juce::Component::SafePointer<MainComponent> safeThis (this);
 
-    juce::Thread::launch ([safeThis, source, dest]
+    juce::Thread::launch ([safeThis, source, dest, load]
     {
-        dest.deleteFile();
-        juce::ChildProcess proc;
-        juce::StringArray args { "ffmpeg", "-y", "-i", source.getFullPathName(),
-                                 "-acodec", "pcm_f32le", dest.getFullPathName() };
-        juce::String error;
-        if (! proc.start (args, 0))
-            error = "ffmpeg not found on PATH. Install ffmpeg or use wav/flac/mp3/ogg.";
-        else if (! proc.waitForProcessToFinish (120000) || ! dest.existsAsFile())
-            error = "ffmpeg conversion failed for " + source.getFileName();
+        const auto error = decodeWithFfmpeg (source, dest);
 
-        juce::MessageManager::callAsync ([safeThis, source, dest, error]
+        juce::MessageManager::callAsync ([safeThis, source, dest, error, load]
         {
             if (safeThis == nullptr) return;
+            if (load != safeThis->fileLoads) { dest.deleteFile(); return; }     // another file was opened meanwhile
             if (error.isNotEmpty()) { safeThis->setStatus (error); return; }
 
             std::unique_ptr<juce::AudioFormatReader> reader (
@@ -1797,6 +1793,8 @@ void MainComponent::finishAudioFileLoad (std::unique_ptr<juce::AudioFormatReader
                                          const juce::File& original, const juce::File& readable)
 {
     renderEngine.stopRender();   // a running render targets the previous file
+    ++fileLoads;
+    const juce::File oldPlayable = currentPlayableFile;
 
     const double srcRate  = reader->sampleRate;
     const int    channels = (int) reader->numChannels;
@@ -1810,6 +1808,10 @@ void MainComponent::finishAudioFileLoad (std::unique_ptr<juce::AudioFormatReader
         setStatus ("Failed to load " + original.getFileName());
         return;
     }
+
+    if (oldPlayable != readable && oldPlayable.getFileName().startsWith ("decode_cache_")
+        && oldPlayable.getParentDirectory() == work.folder())
+        oldPlayable.deleteFile();        // the player let go of it in loadReader
 
     const double len = filePlayer->transport.getLengthInSeconds();
     posSlider.setRange (0.0, juce::jmax (0.01, len));
@@ -1981,8 +1983,7 @@ void MainComponent::syncInstStateAndBounce()
 
     auto setup = deviceManager.getAudioDeviceSetup();
     ++bounceGeneration;
-    const auto out = appDir().getChildFile (juce::String::formatted ("midi_bounce_%04d.wav",
-                                                                     bounceGeneration));
+    const auto out = work.file (juce::String::formatted ("midi_bounce_%04d.wav", bounceGeneration));
     bounceEngine.startBounce (midiSequence, offlineInst.get(),
                               setup.sampleRate > 0 ? setup.sampleRate : 48000.0, out);
 }
@@ -2326,7 +2327,7 @@ void MainComponent::requestGpuRender()
         return;
     gpuWorker.start();
     ++gpuGeneration;
-    const auto out = appDir().getChildFile (juce::String::formatted ("gpu_cache_%04d.wav", gpuGeneration));
+    const auto out = work.file (juce::String::formatted ("gpu_cache_%04d.wav", gpuGeneration));
     gpuWorker.requestRender (currentPlayableFile, out, collectGpuParams());
     gpuStatusLabel.setText ("GPU: rendering...", juce::dontSendNotification);
 }

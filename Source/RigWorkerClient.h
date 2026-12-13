@@ -20,7 +20,8 @@ public:
         stopThread (5000);
     }
 
-    // Fires on the message thread with the result object (the worker's own, or a crash / timeout report).
+    // Fires on the message thread with the result object (the worker's own, or a crash / timeout report;
+    // "job_file" is set when the job was kept, to replay the crash).
     std::function<void (juce::var)> onDone;
 
     bool isRunning() const { return isThreadRunning(); }

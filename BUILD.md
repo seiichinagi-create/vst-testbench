@@ -9,7 +9,7 @@ DAWの重い機能を捨て、「MIDIスイッチング」＋「VST再生」だ�
 ## v0.2.0〜: ソース段3系統 + PRE-RENDERモード
 - **ソース段をコンボで3切替**: ①Live入力(下図の実機経路) ②VSTiプレイバック(MIDI in→VSTi→FX)
   ③音楽ファイルプレイヤー(Play/Pause/Stop/Loop/シーク。WAV/FLAC/MP3/OGGネイティブ、
-  m4a/AAC/OPUS等はffmpegフォールバックで`decode_cache.wav`に変換)
+  m4a/AAC/OPUS等はffmpegフォールバックで`work\<起動ごとのフォルダ>\decode_cache_NNNN.wav`に変換)
 - **PRE-RENDERモード**(ファイル→FX経路限定): FXのオフライン複製でファイル全体をRAMに
   先行レンダリングし、再生はキャッシュを流すだけにする。リアルタイム制約を捨てて
   重い処理を大メモリブロック単位で回す設計。**思想と進化の記録は [docs/PRERENDER.md](docs/PRERENDER.md)**
@@ -74,6 +74,7 @@ cmake --build C:\dev\vst-testbench\build --config Release
 `%APPDATA%\VstTestBench\`
 - `known_plugins.xml` — 読み込み済みプラグインのキャッシュ
 - `audio_settings.xml` — オーディオ/MIDIデバイス設定
+- `work\<起動ごとのフォルダ>\` — 変換した音声・GPU レンダー・バウンス・リグの作業ファイル。複数起動で混ざらないよう起動ごとに分け、終了時に消す(プラグインが落ちたリグのジョブは残す・古い残骸は2週間で消す)
 
 ## 構成
 ```

@@ -70,3 +70,20 @@ target_link_libraries(VstTestBench PRIVATE
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags
 )
+
+# Checks without a window or a device: the gpufx worker line, the ffmpeg fallback, the work folder.
+#   VstTestBenchCacheTest.exe <python.exe> tests/fake_gpufx.py
+juce_add_console_app(VstTestBenchCacheTest PRODUCT_NAME "VstTestBenchCacheTest")
+set_target_properties(VstTestBenchCacheTest PROPERTIES EXCLUDE_FROM_ALL TRUE)
+target_sources(VstTestBenchCacheTest PRIVATE tests/cache_test.cpp)
+target_include_directories(VstTestBenchCacheTest PRIVATE Source)
+target_compile_definitions(VstTestBenchCacheTest PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_MODAL_LOOPS_PERMITTED=1
+)
+target_link_libraries(VstTestBenchCacheTest PRIVATE
+    juce::juce_audio_utils
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)

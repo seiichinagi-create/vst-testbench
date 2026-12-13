@@ -15,6 +15,7 @@
 #include "MixStrips.h"
 #include "MixerPanel.h"
 #include "RigWorkerClient.h"
+#include "WorkFolder.h"
 #include "ControlServer.h"
 #include "MidiMonitor.h"
 
@@ -44,6 +45,9 @@ public:
     void resized() override;
 
 private:
+    // the files this bench makes for itself; before everything that writes or plays them, so it goes last
+    WorkFolder work { appDir().getChildFile ("work") };
+
     using Graph = juce::AudioProcessorGraph;
 
     enum SourceMode { srcLive = 1, srcInstrument = 2, srcFile = 3 };
@@ -353,6 +357,7 @@ private:
     GpuFxWorker gpuWorker;
     juce::File  currentGpuFile;       // last completed gpufx output (generation file)
     int         gpuGeneration = 0;
+    int         fileLoads = 0;        // counts loads of the file player: a conversion that ends after a newer load is dropped
     std::atomic<bool> gpuDirty { false };
     std::atomic<juce::uint32> lastGpuChangeMs { 0 };
     juce::String gpuReadyText { "GPU: worker ready" };

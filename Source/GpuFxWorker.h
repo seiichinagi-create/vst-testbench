@@ -3,6 +3,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
 #include <string>
+#include <utility>
 
 //==============================================================================
 // Client for the persistent gpufx render worker (gpufx.py --serve).
@@ -16,18 +17,29 @@
 // "describe" to fetch the parameter schema, then service render requests.
 // Requests are latest-wins: a knob change during a render simply replaces
 // the pending one. Callbacks are delivered on the message thread.
+//
+// A request that gets no answer within its limit costs the connection (and the
+// worker, if it is ours): a late answer would otherwise be taken for the answer
+// to the next request. The owner's next start() connects again.
 //==============================================================================
 class GpuFxWorker : private juce::Thread
 {
 public:
     enum class State { off, starting, connecting, ready, rendering, error };
 
-    GpuFxWorker() : juce::Thread ("gpufx worker") {}
-    ~GpuFxWorker() override { shutdown(); }
+    struct Options
+    {
+        int          port          = 8765;
+        juce::String python        { "C:\\ComfyUI\\.venv\\Scripts\\python.exe" };
+        juce::String script        { "C:\\dev\\gpufx\\gpufx.py" };
+        // Long files take a while; renders are ~50-150x realtime, so 15 min
+        // of wall clock covers anything the RAM cache ceiling allows.
+        int          renderLimitMs = 15 * 60 * 1000;
+    };
 
-    static constexpr int defaultPort = 8765;
-    static constexpr const char* pythonExe  = "C:\\ComfyUI\\.venv\\Scripts\\python.exe";
-    static constexpr const char* scriptPath = "C:\\dev\\gpufx\\gpufx.py";
+    GpuFxWorker() : GpuFxWorker (Options()) {}
+    explicit GpuFxWorker (Options o) : juce::Thread ("gpufx worker"), options (std::move (o)) {}
+    ~GpuFxWorker() override { shutdown(); }
 
     // Both fire on the message thread.
     std::function<void (juce::var)> onSchemaReady;
@@ -85,11 +97,13 @@ private:
     {
         if (! connectOrLaunch())
         {
+            dropConnection();
             if (! threadShouldExit()) state = State::error;
             return;
         }
         if (! fetchSchema())
         {
+            dropConnection();
             state = State::error;
             return;
         }
@@ -119,20 +133,19 @@ private:
             obj->setProperty ("out", out.getFullPathName());
             obj->setProperty ("params", params);
 
-            // Long files take a while; renders are ~50-150x realtime, so 15 min
-            // of wall clock covers anything the RAM cache ceiling allows.
-            const auto resp = rpc (juce::var (obj), 15 * 60 * 1000);
+            const auto resp = rpc (juce::var (obj), options.renderLimitMs);
             const bool ok = resp["status"].toString() == "done";
             const juce::String info = ok
                 ? juce::String (double (resp["xrt"]), 1) + "x realtime"
-                : (resp.isVoid() ? juce::String ("no response from worker")
+                : (resp.isVoid() ? noAnswer
                                  : resp["message"].toString());
 
             if (threadShouldExit())
                 break;
-            if (! socket.isConnected())
+            if (resp.isVoid())
             {
-                setError ("connection to worker lost");
+                dropConnection();
+                setError (info);
                 state = State::error;
             }
             else
@@ -159,7 +172,8 @@ private:
     bool tryConnect (int timeoutMs)
     {
         socket.close();
-        return socket.connect ("127.0.0.1", defaultPort, timeoutMs);
+        rxBuffer.clear();
+        return socket.connect ("127.0.0.1", options.port, timeoutMs);
     }
 
     bool connectOrLaunch()
@@ -167,12 +181,12 @@ private:
         if (tryConnect (500))
             return true;   // reuse a worker somebody already started
 
-        const juce::File py (pythonExe), script (scriptPath);
-        if (! py.existsAsFile())     { setError (juce::String (pythonExe)  + " not found"); return false; }
-        if (! script.existsAsFile()) { setError (juce::String (scriptPath) + " not found"); return false; }
+        const juce::File py (options.python), script (options.script);
+        if (! py.existsAsFile())     { setError (options.python + " not found"); return false; }
+        if (! script.existsAsFile()) { setError (options.script + " not found"); return false; }
 
         juce::StringArray args { py.getFullPathName(), script.getFullPathName(),
-                                 "--serve", "--port", juce::String (defaultPort) };
+                                 "--serve", "--port", juce::String (options.port) };
         if (! child.start (args, 0))
         {
             setError ("failed to launch gpufx worker process");
@@ -204,7 +218,8 @@ private:
             setError (resp.isVoid() ? "describe failed (no response)" : resp["message"].toString());
             return false;
         }
-        if (onSchemaReady != nullptr)
+        // once: the owner builds its knobs from it, and a new connection must not reset them
+        if (onSchemaReady != nullptr && ! std::exchange (schemaDelivered, true))
         {
             auto cb = onSchemaReady;
             juce::MessageManager::callAsync ([cb, resp] { cb (resp); });
@@ -213,12 +228,25 @@ private:
     }
 
     //==========================================================================
+    // The answer, or void when none came (noAnswer says why): the connection is of no use then.
     juce::var rpc (const juce::var& request, int timeoutMs)
     {
+        noAnswer = "connection to worker lost";
         if (! sendLine (juce::JSON::toString (request, true)))
             return {};
         const auto line = readLine (timeoutMs);
         return line.isEmpty() ? juce::var() : juce::JSON::parse (line);
+    }
+
+    void dropConnection()
+    {
+        socket.close();
+        rxBuffer.clear();
+        if (std::exchange (weLaunched, false))
+        {
+            child.kill();
+            child.waitForProcessToFinish (2000);   // until then it holds the port
+        }
     }
 
     bool sendLine (const juce::String& s)
@@ -241,8 +269,13 @@ private:
                 rxBuffer.erase (0, nl + 1);
                 return juce::String::fromUTF8 (line.c_str(), (int) line.size());
             }
-            if (threadShouldExit() || juce::Time::getMillisecondCounterHiRes() > deadline)
+            if (threadShouldExit())
                 return {};
+            if (juce::Time::getMillisecondCounterHiRes() > deadline)
+            {
+                noAnswer = "no response from worker within " + juce::String (timeoutMs / 1000) + " s";
+                return {};
+            }
 
             const int ready = socket.waitUntilReady (true, 200);
             if (ready < 0)
@@ -265,10 +298,13 @@ private:
     }
 
     //==========================================================================
+    const Options         options;
     juce::StreamingSocket socket;
     juce::ChildProcess    child;
     bool                  weLaunched = false;
     std::string           rxBuffer;
+    juce::String          noAnswer;                  // worker thread only
+    bool                  schemaDelivered = false;   // worker thread only
     int                   requestId = 0;
 
     std::atomic<State> state { State::off };
