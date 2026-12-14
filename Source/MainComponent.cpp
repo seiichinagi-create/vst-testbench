@@ -531,6 +531,12 @@ MainComponent::~MainComponent()
     if (auto xml = deviceManager.createStateXml())
         xml->writeTo (audioStateFile());
 
+    // Close the MIDI inputs here, while the device manager is whole, and only after its state is saved (the
+    // state lists the open ones). Its destructor would close them after its MIDI callback lock is gone, and a
+    // message that arrives while an input is closing enters that dead lock: the crash on quit.
+    for (const auto& dev : juce::MidiInput::getAvailableDevices())
+        deviceManager.setMidiInputDeviceEnabled (dev.identifier, false);
+
     const juce::ScopedLock sl (midiOutLock);
     midiOut.reset();
 }
