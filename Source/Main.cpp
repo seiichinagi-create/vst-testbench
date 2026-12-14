@@ -76,7 +76,15 @@ public:
         void startRender()
         {
             spec.progress = [this] (const juce::String& m) { log (m); };
-            render.onDone = [this] (juce::var r) { finishWith (std::move (r)); };
+            render.onDone = [this] (juce::var r)
+            {
+#if JUCE_PLUGINHOST_ARA
+                // now, while the plug-in lives: the render posts this call first and the graph's end (which
+                // destroys the plug-in) right after it, and the session still talks to the plug-in as it goes
+                araSession.reset();
+#endif
+                finishWith (std::move (r));
+            };
             render.start (std::move (spec));
         }
 
@@ -109,7 +117,7 @@ public:
         juce::AudioPluginFormatManager formats;
         RigRender::Spec spec;
 #if JUCE_PLUGINHOST_ARA
-        std::unique_ptr<AraSession> araSession;      // outlives the render: the plug-in stays bound until the process ends
+        std::unique_ptr<AraSession> araSession;      // let go in onDone: after the render, before the plug-in is destroyed
 #endif
         RigRender render;
     };

@@ -124,6 +124,8 @@ private:
             jobFile.deleteFile();
         }
         result.getDynamicObject()->setProperty ("worker_seconds", seconds);
+        if (! timedOut)   // not 0 beside "ok": the render is complete, the worker crashed while it went down
+            result.getDynamicObject()->setProperty ("worker_exit_code", "0x" + juce::String::toHexString ((int) exitCode).toUpperCase());
         deliver (result);
     }
 

@@ -13,9 +13,9 @@
 // it as a PLAYBACK RENDERER, and then renders the region when the rig runs it, like any other source.
 //
 // Everything happens on the message thread; the factory comes back asynchronously. Keep the session alive for as long as
-// the plug-in is used, and let it go BEFORE the plug-in instance is destroyed is not possible here (the graph destroys
-// the instance on the message thread when the render ends), so the session releases its model objects first and the
-// bound extension last, in the order JUCE's own notes ask for.
+// the plug-in is used (until the render has released its resources), and let it go BEFORE the plug-in instance is
+// destroyed: taking the region from the renderer calls into the instance, and after its end that is a crash. The
+// graph destroys the instance on the message thread right after the render's onDone, so onDone is the place.
 //==============================================================================
 class AraSession
 {

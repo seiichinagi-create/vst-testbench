@@ -73,6 +73,7 @@ class Rig:
     def __init__(self):
         self.tb = TestBench()
         self.dir = os.path.join(os.environ["APPDATA"], "VstTestBench")
+        self.crashed = []     # workers that wrote a good result and then crashed on the way out
 
     def render(self, out, **kw):
         args = dict(tail=1.0, out=out)
@@ -87,6 +88,8 @@ class Rig:
         res = self.tb.call("status")["rig"]
         if not res.get("ok"):
             raise RuntimeError("render: %s" % res.get("error"))
+        if res["worker_exit_code"] != "0x0":
+            self.crashed.append(f"{kw.get('source', 'midi')} render of {os.path.basename(out)}: {res['worker_exit_code']}")
         return res
 
     def read(self, out):
@@ -751,6 +754,9 @@ def main():
 
     # 9: instance interference (findings about plugins)
     instance_interference(rig, a.interference, notes)
+
+    if rig.crashed:
+        bad.append(f"{len(rig.crashed)} rig workers crashed after their render: " + ", ".join(rig.crashed))
 
     for n_ in notes:
         print("  NOTE (a finding about a plugin, not a failure of the rig):", n_)
