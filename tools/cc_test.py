@@ -40,6 +40,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 #   note  : test note (drums use GM key notes: 36 kick, 38 snare)
 #   pb    : False for instruments without pitch (drums, TALA-style samplers)
 #   dur/tail: note length and render tail in seconds
+#   knob74: CC74 moves the Brightness knob's parameter (CC21) RELATIVE to where
+#           the knob is (user's ruling 2026-12-30): CC74=64 must leave the
+#           sound exactly as the knob set it, 127/0 move it the knob's way.
+#   knob74_inv: that knob darkens as it goes up (3Face's Filter Depth): CC74
+#           still brightens upwards, so it moves opposite to the knob.
+#   settle: ms the rig waits after prepareToPlay (3Face loads its samples on
+#           a thread from there).
+#   rel74 : CC74 is relative inside the engine (no knob to compare with).
+#   rel1  : CC1 only adds on top of the preset: CC1=0 must change nothing.
 #   hits  : the CCs this instrument is EXPECTED to handle (from the survey
 #           tables, src/ evidence). A CC outside `hits` is reported "n/a",
 #           never FAIL: "not built" and "broken" must stay distinguishable.
@@ -48,14 +57,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 #           (one hit leaves nothing sounding when the CC arrives).
 # ---------------------------------------------------------------------------
 INSTRUMENTS = {
-    "SN Morph Pad":            dict(note=60, dur=2.0, tail=1.0, pb=True,  stage11=True,
+    "SN Morph Pad":            dict(rel74=True, rel1=True, ref="C:/Program Files/Common Files/VST3/SN Morph Pad.vst3", note=60, dur=2.0, tail=1.0, pb=True,  stage11=True,
                                     hits={"CC1", "CC74", "CC64", "CC120", "CC123"}),
-    "Retrophie SN":            dict(note=60, dur=2.0, tail=1.0, pb=True,  stage11=True,
+    "Retrophie SN":            dict(rel74=True, rel1=True, note=60, dur=2.0, tail=1.0, pb=True,  stage11=True,
                                     hits={"CC1", "CC74", "CC64", "CC120", "CC123"}),
     "Bass Cafeteria":          dict(knob74=True, note=36, dur=1.5, tail=1.0, pb=True,
                                     hits={"CC74", "CC120", "CC123"}),
-    "PM EPiano":               dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False,
-                                    hits={"CC74", "CC64", "CC123"}),
+    "PM EPiano":               dict(knob74=True, rel1=True, note=60, dur=2.0, tail=1.0, pb=False,
+                                    hits={"CC1", "CC74", "CC64", "CC123"}),
     "PM Piano":                dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False,
                                     hits={"CC74", "CC64", "CC123"}),
     "PM Giant Rubber":         dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False,
@@ -70,17 +79,17 @@ INSTRUMENTS = {
     "Eight Orbits":            dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False, stage11=True,
                                     ref="C:/Program Files/Common Files/VST3/Eight Orbits.vst3",
                                     hits={"CC74", "CC120", "CC123"}),
-    "PAGANIHANDS":             dict(note=60, dur=2.0, tail=1.0, pb=True,
+    "PAGANIHANDS":             dict(rel74=True, rel1=True, note=60, dur=2.0, tail=1.0, pb=True,
                                     hits={"CC1", "CC74", "CC123"}),
     "Flesh808":                dict(knob74=True, note=42, dur=1.5, tail=1.0, pb=False,
                                     hits={"CC74"}, second_hit=True),
     "DroneWeaver VER2":        dict(note=60, dur=2.0, tail=1.0, pb=False,
                                     hits=set(), lead=5.0, warm=(48, 55, 64)),
-    "3Face Sampler":           dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False, stage11=True,
+    "3Face Sampler":           dict(knob74=True, knob74_inv=True, rel1=True, settle=3000, second_hit=True, note=60, dur=2.0, tail=1.0, pb=False, stage11=True,
                                     hits={"CC1", "CC74"}),
     "Heptode":                 dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False,
                                     hits={"CC74", "CC123"}),
-    "Retro Student Sampler":   dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=True,
+    "Retro Student Sampler":   dict(knob74=True, rel1=True, note=60, dur=2.0, tail=1.0, pb=True,
                                     hits={"CC1", "CC74"}),
     "GRAIN-SHAPER":            dict(note=60, dur=2.0, tail=1.0, pb=False,
                                     hits=set()),
@@ -145,7 +154,7 @@ def render(tb, inst_name, events, out_path):
                   + [dict(e, t=e.get("t", 0.0) + lead) for e in events])
     LEAD[out_path] = lead
     r = tb.call("rig_render", inst=ref, events=events, out=out_path,
-                rate=RATE, block=512, tail=inst["tail"])
+                rate=RATE, block=512, tail=inst["tail"], settle=inst.get("settle", 500))
     if not r.get("ok"):
         raise RuntimeError("rig_render failed: %s" % json.dumps(r)[:200])
     tb.wait_idle(timeout=300)
@@ -456,57 +465,76 @@ def test_cc10(tb, name, tmpdir):
 
 
 def test_cc74(tb, name, tmpdir):
-    """CC74 0 vs 127, with a second note at 0.6 s: physical models read their
-    tone when a note starts, so a held note alone cannot show it.
+    """CC74 0 / 64 / 127, with a second note at 0.6 s: physical models read
+    their tone when a note starts, so a held note alone cannot show it.
 
-    Instruments whose CC74 drives the same parameter as their Brightness knob
-    (CC21, the slot table; `knob74`) must do exactly what the knob does: the
-    centroid ratio bright/dark of CC74 within 2 % of CC21's. That is the design
-    ("CC74 = the brightness knob"), so it is the thing to test, and it needs no
-    guessed threshold. When the knob itself moves the centroid by less than 1 %
-    at this note, CC74 cannot be judged here: n/a.
-
-    Instruments with their own CC74 (relative cutoff, MPE slide) must move the
-    centroid by 15 % or more between 0 and 127: Morph Pad / Retrophie sweep the
-    cutoff four octaves across that span."""
+    Relative instruments (knob74 / rel74; the user's ruling 2026-12-30):
+      - CC74=64 is bit-identical to no CC74 (a GM reset never moves a preset).
+        knob74 instruments are first set OFF the knob's middle (CC21=100 before
+        the note), so an absolute CC74 (64 = knob middle) cannot pass this.
+      - 127 is not darker and 0 not brighter than the preset, and 127 vs 0
+        moves the centroid by 3 % or more. The direction is the knob's own
+        (CC21 0 vs 127 rendered separately); n/a when the knob itself moves the
+        centroid by less than 1 % at this note.
+    Others (MPE slide): the centroid ratio 127/0 must be 1.15 or more."""
     inst = INSTRUMENTS[name]
     second = dict(t=0.6, type="note_on", ch=1, note=inst["note"], vel=100, dur=0.6)
-    A, B, Cs, Ds, det, d_ab = _takes(tb, name, tmpdir, extra_a=[second], extra_b=[second],
-                                     extra_c=[[CC74_ZERO, second], [CC74_FULL, second]],
+    knob = inst.get("knob74")
+    rel = knob or inst.get("rel74")
+    pre = [dict(t=0.02, type="cc", ch=1, cc=21, value=100)] if knob else []
+    A, B, Cs, Ds, det, d_ab = _takes(tb, name, tmpdir, extra_a=pre + [second], extra_b=pre + [second],
+                                     extra_c=[pre + [CC74_ZERO, second], pre + [CC74_FULL, second]]
+                                             + ([pre + [dict(CC74_ZERO, value=64), second]] if rel else []),
                                      extra_d=([[dict(CC74_ZERO, cc=21), second],
                                                [dict(CC74_FULL, cc=21), second]]
-                                              if inst.get("knob74") else None))
-    C0, C127 = Cs
+                                              if knob else None))
+    C0, C127 = Cs[0], Cs[1]
     slack = pre_slack(tb, name)
     pre_ok, d_pre = cmp_prefix(A, C127, 1e-6, T_CC, slack)
+    cenA = spectral_centroid(A, *T_MID)
     cen0 = spectral_centroid(C0, *T_MID)
     cen1 = spectral_centroid(C127, *T_MID)
     ratio = cen1 / cen0 if cen0 > 0 else 0.0
-    if inst.get("knob74"):
+    if not rel:
+        ok = det and pre_ok and ratio >= 1.15
+        return dict(ok=ok, det=det, d_ab=d_ab, pre_diff=d_pre, slack_s=slack,
+                    cen_0=cen0, cen_127=cen1, ratio=ratio,
+                    note="CC74 127/0 centroid ratio %.2f (want >=1.15)" % ratio)
+    same64, d64 = cmp_ok(A, Cs[2], 1e-6)
+    sign, kratio = 1.0, None
+    if knob:
         K0, K127 = Ds
         k0 = spectral_centroid(K0, *T_MID)
         k1 = spectral_centroid(K127, *T_MID)
         kratio = k1 / k0 if k0 > 0 else 0.0
         if abs(kratio - 1.0) < 0.01:
-            return dict(ok=False, na=True, ratio=ratio, knob_ratio=kratio,
+            return dict(ok=False, na=True, ratio=ratio, knob_ratio=kratio, same64=same64,
                         note="CC74: n/a (the Brightness knob itself moves the centroid %.3fx here)" % kratio)
-        same = abs(ratio / kratio - 1.0) <= 0.02
-        ok = det and pre_ok and same
-        return dict(ok=ok, det=det, d_ab=d_ab, pre_diff=d_pre, slack_s=slack,
-                    cen_0=cen0, cen_127=cen1, ratio=ratio, knob_ratio=kratio,
-                    note="CC74 127/0 centroid ratio %.3f vs the knob (CC21) %.3f (want within 2%%)"
-                         % (ratio, kratio))
-    ok = det and pre_ok and ratio >= 1.15
+        sign = 1.0 if kratio > 1.0 else -1.0
+        if inst.get("knob74_inv"):
+            sign = -sign      # the knob darkens as it goes up (a filter depth); CC74 up still brightens
+    lg = lambda x: float(np.log(x)) if x > 0 else -99.0
+    up_ok = sign * lg(cen1 / cenA if cenA > 0 else 0) >= -0.005
+    dn_ok = sign * lg(cenA / cen0 if cen0 > 0 else 0) >= -0.005
+    moves = sign * lg(ratio) >= lg(1.03)
+    ok = det and pre_ok and same64 and up_ok and dn_ok and moves
     return dict(ok=ok, det=det, d_ab=d_ab, pre_diff=d_pre, slack_s=slack,
-                cen_0=cen0, cen_127=cen1, ratio=ratio,
-                note="CC74 127/0 centroid ratio %.2f (want >=1.15)" % ratio)
+                cen_0=cen0, cen_64=cenA, cen_127=cen1, ratio=ratio, knob_ratio=kratio,
+                same64=same64, d64=d64,
+                note="CC74 relative: 64 = preset %s; 0/preset/127 centroid %.0f/%.0f/%.0f Hz "
+                     "(ratio %.3f, knob way %s, want >=3%%)"
+                     % (same64, cen0, cenA, cen1, ratio, "up" if sign > 0 else "down"))
 
 
 def test_cc1(tb, name, tmpdir):
     """CC1=127 (mod wheel): the after-section must change (any audible amount;
     the exact behaviour is per-instrument). Pre-CC region must match."""
-    A, B, Cs, Ds, det, d_ab = _takes(tb, name, tmpdir, extra_c=[CC1_EVENT])
+    inst = INSTRUMENTS[name]
+    rel1 = inst.get("rel1")
+    A, B, Cs, Ds, det, d_ab = _takes(tb, name, tmpdir,
+                                     extra_c=[CC1_EVENT] + ([dict(CC1_EVENT, value=0)] if rel1 else []))
     C = Cs[0]
+    zero_ok, d_zero = cmp_ok(A, Cs[1], 1e-6) if rel1 else (True, 0.0)
     slack = pre_slack(tb, name)
     pre_ok, d_pre = cmp_prefix(A, C, 1e-6, T_CC, slack)
     a, b = clamp(A, *T_MID)
@@ -516,31 +544,38 @@ def test_cc1(tb, name, tmpdir):
     diff = float(np.max(np.abs(seg_a - seg_c))) if seg_a.size else 0.0
     rip_a = envelope_ripple(A, *T_MID)
     rip_c = envelope_ripple(C, *T_MID)
-    ok = det and pre_ok and diff > 1e-3
+    ok = det and pre_ok and diff > 1e-3 and zero_ok
     return dict(ok=ok, det=det, d_ab=d_ab, pre_diff=d_pre, slack_s=slack,
-                max_diff=diff,
+                max_diff=diff, zero_ok=zero_ok, zero_diff=d_zero,
                 ripple_a=rip_a, ripple_c=rip_c,
-                note="CC1=127: after-section max diff %.4f (want >0.001)" % diff)
+                note="CC1=127: after-section max diff %.4f (want >0.001)%s"
+                     % (diff, ("; CC1=0 = preset %s" % zero_ok) if rel1 else ""))
 
 
 def test_cc64(tb, name, tmpdir):
-    """Sustain: note off at 0.5 s. Pedal-down (CC64 at 0.3 s, up at 0.9 s) vs
-    pedal-up (no CC64). The comparison time is taken from A itself: the first
-    moment A has dropped 20 dB below its note-on level (a fixed window misses
-    long-release instruments). At that moment C must be >10 dB above A (the
-    pedal keeps the sound), and after the pedal is released (0.9 s + a short
-    release) C must drop again (it stops)."""
+    """Sustain, judged the way a damper works (2026-12-30). Note off at 0.5 s;
+    pedal down at 0.3 s, up at 0.9 s (C); the same key HELD to 0.9 s without
+    the pedal (H); no pedal (A).
+
+    - the damper stays up while the pedal is down: after the note-off C decays
+      no faster than the held key (slope 0.6->0.85 s within 20 dB/s of H's),
+      and C is >10 dB above A where A has dropped 20 dB (0.65..0.83 s);
+    - it comes down when the pedal is released: C falls >=10 dB within A's own
+      release time (+0.1 s) after 0.9 s.
+    C's level against H is reported (an instrument may sound different with
+    every damper up, e.g. sympathetic strings) but does not decide.
+    n/a when A never drops 20 dB (the release outlasts the render)."""
     inst = INSTRUMENTS[name]
     ev = [dict(t=0.1, type="note_on", ch=1, note=inst["note"], vel=100, dur=0.4)]
     a = render(tb, name, ev, os.path.join(tmpdir, "a.wav"))
     b = render(tb, name, ev, os.path.join(tmpdir, "b.wav"))
     c = render(tb, name, ev + [CC64_DOWN, CC64_UP], os.path.join(tmpdir, "c.wav"))
-    A, B, C = load(a), load(b), load(c)
+    h = render(tb, name, [dict(ev[0], dur=0.8)], os.path.join(tmpdir, "h.wav"))
+    A, B, C, H = load(a), load(b), load(c), load(h)
     det, d_ab = cmp_ok(A, B, 1e-9)
-    # time when A has fallen 20 dB below its note-on level
     lvl_on = rms_db(A, 0.3, 0.5)
     t_drop = None
-    for i in range(int(0.5 * RATE), A.shape[0]):
+    for i in range(int(0.5 * RATE), A.shape[0], int(0.005 * RATE)):
         if rms_db(A, i / RATE, i / RATE + 0.05) < lvl_on - 20.0:
             t_drop = i / RATE
             break
@@ -548,18 +583,25 @@ def test_cc64(tb, name, tmpdir):
         return dict(ok=False, na=True, det=det, d_ab=d_ab,
                     note="CC64: n/a (the instrument's own release outlasts the render: "
                          "A never drops 20 dB after the note-off)")
-    a_at = rms_db(A, t_drop, t_drop + 0.05)
-    c_at = rms_db(C, t_drop, t_drop + 0.05)
-    held = c_at - a_at > 10.0
-    # after the pedal is released the sound must stop again
-    c_after = rms_db(C, 1.0, 1.2)
-    released = c_after < c_at - 6.0
-    ok = det and held and released
-    return dict(ok=ok, det=det, d_ab=d_ab, t_drop=t_drop,
-                a_at=a_at, c_at=c_at, c_after=c_after,
-                note="CC64: at %.2f s C %.1f vs A %.1f dB (want >10); "
-                     "after release %.1f dB (want >6 below)"
-                     % (t_drop, c_at, a_at, c_after))
+    slope = lambda x: (rms_db(x, 0.6, 0.65) - rms_db(x, 0.8, 0.85)) / 0.2   # dB/s of decay
+    s_c, s_h = slope(C), slope(H)
+    # where A has gone (its own release), but not before 0.15 s after the note-off
+    # (a damper takes ~0.1 s to stop a string) and not past the pedal-up at 0.9 s
+    tj = min(max(t_drop, 0.65), 0.83)
+    a_65, c_65 = rms_db(A, tj, tj + 0.05), rms_db(C, tj, tj + 0.05)
+    up = s_c <= s_h + 20.0 and c_65 - a_65 > 10.0
+    rel = t_drop - 0.5
+    c_before = rms_db(C, 0.8, 0.85)
+    c_after = rms_db(C, 0.9 + rel + 0.1, 0.9 + rel + 0.15)
+    down = c_after < c_before - 10.0
+    vs_held = c_65 - rms_db(H, tj, tj + 0.05)
+    ok = det and up and down
+    return dict(ok=ok, det=det, d_ab=d_ab, t_drop=t_drop, slope_c=s_c, slope_h=s_h,
+                a_65=a_65, c_65=c_65, c_before=c_before, c_after=c_after, vs_held=vs_held,
+                note="CC64: decay with pedal %.0f vs held %.0f dB/s (want within 20); "
+                     "%.1f dB over no pedal (want >10); pedal up -> %.1f dB (want >=10 down); "
+                     "vs held key %+.1f dB"
+                     % (s_c, s_h, c_65 - a_65, c_before - c_after, vs_held))
 
 
 def test_cc123(tb, name, tmpdir):
