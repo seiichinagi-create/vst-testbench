@@ -88,7 +88,7 @@ INSTRUMENTS = {
     "3Face Sampler":           dict(knob74=True, knob74_inv=True, rel1=True, settle=3000, second_hit=True, note=60, dur=2.0, tail=1.0, pb=False, stage11=True,
                                     hits={"CC1", "CC74"}),
     "Heptode":                 dict(knob74=True, note=60, dur=2.0, tail=1.0, pb=False,
-                                    hits={"CC74", "CC123"}),
+                                    hits={"CC74", "CC120", "CC123"}),
     "Retro Student Sampler":   dict(knob74=True, rel1=True, note=60, dur=2.0, tail=1.0, pb=True,
                                     hits={"CC1", "CC74"}),
     "GRAIN-SHAPER":            dict(note=60, dur=2.0, tail=1.0, pb=False,
